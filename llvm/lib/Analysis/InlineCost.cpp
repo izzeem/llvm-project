@@ -2832,8 +2832,18 @@ InlineResult CallAnalyzer::analyze() {
   // Populate our simplified values by mapping from function arguments to call
   // arguments with known important simplifications.
   auto CAI = CandidateCall.arg_begin();
+  unsigned ArgNo = 0;
   for (Argument &FAI : F.args()) {
     assert(CAI != CandidateCall.arg_end());
+    // Inlining a non-readonly callee with a byval parameter materializes a
+    // static alloca copy in the caller's entry block (HandleByValArgument).
+    if (CandidateCall.isByValArgument(ArgNo) && !F.onlyReadsMemory()) {
+      if (Type *ByValTy = CandidateCall.getParamByValType(ArgNo)) {
+        TypeSize Size = DL.getTypeAllocSize(ByValTy);
+        AllocatedSize = SaturatingAdd(Size.getKnownMinValue(), AllocatedSize);
+      }
+    }
+
     SimplifiedValues[&FAI] = *CAI;
     if (isa<Constant>(*CAI))
       ++NumConstantArgs;
@@ -2850,6 +2860,7 @@ InlineResult CallAnalyzer::analyze() {
       }
     }
     ++CAI;
+    ++ArgNo;
   }
   NumConstantOffsetPtrArgs = ConstantOffsetPtrs.size();
   NumAllocaArgs = SROAArgValues.size();
