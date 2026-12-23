@@ -261,6 +261,8 @@ defm : ValueField<"inline-instr-cost", "int", "5",
   "Cost of a single instruction when inlining">;
 defm : OptionalValueField<"inline-max-stacksize", "size_t",
   "Do not inline functions with a stack size that exceeds the specified limit">;
+defm : OptionalValueField<"inline-max-caller-stacksize", "size_t",
+  "Do not inline functions if the estimated caller stack size after inlining exceeds the specified limit">;
 defm : ValueField<"inline-memaccess-cost", "int", "0",
   "Cost of load/store instruction when inlining">;
 // -inline-savings-multiplier overrides per TTI multipliers iff it is specified

@@ -28,6 +28,7 @@
 #include "llvm/Analysis/MemoryBuiltins.h"
 #include "llvm/Analysis/OptimizationRemarkEmitter.h"
 #include "llvm/Analysis/ProfileSummaryInfo.h"
+#include "llvm/Analysis/StackLifetime.h"
 #include "llvm/Analysis/TargetLibraryInfo.h"
 #include "llvm/Analysis/TargetTransformInfo.h"
 #include "llvm/Analysis/ValueTracking.h"
@@ -2951,6 +2952,102 @@ InlineResult CallAnalyzer::analyze() {
     FinalStackSizeThreshold = *AttrMaxStackSize;
   if (AllocatedSize > FinalStackSizeThreshold)
     return InlineResult::failure("stacksize");
+
+  // If inlining would grow the caller's estimated stack frame beyond the
+  // user-specified caller budget, do not inline callees that add static stack
+  // allocations. Caller allocas that are provably dead at CandidateCall (via
+  // StackLifetime::LivenessType::May) can share stack slots with the inlined
+  // callee via StackColoring, so only allocations exceeding that reusable hole
+  // count as net frame growth.
+  // The command line option overrides a limit set in the function attributes.
+  std::optional<size_t> MaxCallerStackSize = Opts.inline_max_caller_stacksize;
+  if (!MaxCallerStackSize) {
+    if (std::optional<int> AttrMax = getStringFnAttrAsInt(
+            Caller, InlineConstants::MaxInlineCallerStackSizeAttributeName)) {
+      if (*AttrMax >= 0)
+        MaxCallerStackSize = static_cast<size_t>(*AttrMax);
+    }
+  }
+  if (MaxCallerStackSize && AllocatedSize > 0) {
+    uint64_t AlwaysLiveSize = 0;
+    uint64_t ScopedSize = 0;
+    SmallVector<std::pair<const AllocaInst *, uint64_t>, 16> ScopedAllocas;
+    for (const Instruction &I : Caller->getEntryBlock()) {
+      const auto *AI = dyn_cast<AllocaInst>(&I);
+      if (!AI || AI->use_empty() || !AI->isStaticAlloca())
+        continue;
+      uint64_t Size = AI->getAllocationSize(DL)
+                          .value_or(TypeSize::getZero())
+                          .getKnownMinValue();
+      if (Size == 0)
+        continue;
+      bool HasLifetimeStart = any_of(AI->users(), [](const User *U) {
+        const auto *II = dyn_cast<IntrinsicInst>(U);
+        return II && II->getIntrinsicID() == Intrinsic::lifetime_start;
+      });
+      if (HasLifetimeStart) {
+        ScopedSize = SaturatingAdd(Size, ScopedSize);
+        ScopedAllocas.emplace_back(AI, Size);
+      } else {
+        AlwaysLiveSize = SaturatingAdd(Size, AlwaysLiveSize);
+      }
+    }
+
+    uint64_t TotalCallerSize = SaturatingAdd(AlwaysLiveSize, ScopedSize);
+    if (SaturatingAdd(TotalCallerSize, AllocatedSize) > *MaxCallerStackSize) {
+      // Fast-reject when no scoped caller allocas can absorb the callee's
+      // stack, or when the caller is too large for per-call StackLifetime.
+      constexpr size_t MaxCallerBlocksForLifetime = 2048;
+      if (ScopedAllocas.empty() ||
+          Caller->size() > MaxCallerBlocksForLifetime ||
+          (AllocatedSize > ScopedSize &&
+           SaturatingAdd(AlwaysLiveSize, AllocatedSize) > *MaxCallerStackSize))
+        return InlineResult::failure("caller stacksize");
+
+      SmallVector<const AllocaInst *, 16> AllocaPtrs;
+      AllocaPtrs.reserve(ScopedAllocas.size());
+      for (const auto &[AI, _] : ScopedAllocas)
+        AllocaPtrs.push_back(AI);
+
+      StackLifetime SL(*Caller, AllocaPtrs, StackLifetime::LivenessType::May);
+      SL.run();
+      if (!SL.isReachable(&CandidateCall))
+        return InlineResult::failure("caller stacksize");
+
+      uint64_t LiveCallerSize = AlwaysLiveSize;
+      SmallVector<std::pair<const AllocaInst *, uint64_t>, 16> DeadAllocas;
+      for (const auto &[AI, Size] : ScopedAllocas) {
+        if (SL.isAliveAfter(AI, &CandidateCall))
+          LiveCallerSize = SaturatingAdd(Size, LiveCallerSize);
+        else
+          DeadAllocas.emplace_back(AI, Size);
+      }
+
+      // Compute a conservative reusable dead-slot hole: a mutually-overlapping
+      // clique of caller allocas that are all dead at CandidateCall.
+      llvm::stable_sort(DeadAllocas, [](const auto &A, const auto &B) {
+        return A.second > B.second;
+      });
+      SmallVector<const AllocaInst *, 8> DeadClique;
+      uint64_t DeadHole = 0;
+      for (const auto &[AI, Size] : DeadAllocas) {
+        const StackLifetime::LiveRange &LR = SL.getLiveRange(AI);
+        if (all_of(DeadClique, [&](const AllocaInst *M) {
+              return LR.overlaps(SL.getLiveRange(M));
+            })) {
+          DeadClique.push_back(AI);
+          DeadHole = SaturatingAdd(Size, DeadHole);
+        }
+      }
+
+      uint64_t NetGrowth =
+          AllocatedSize > DeadHole ? AllocatedSize - DeadHole : 0;
+      uint64_t EstimatedCallerAfter =
+          SaturatingAdd(LiveCallerSize, std::max(DeadHole, AllocatedSize));
+      if (NetGrowth > 0 && EstimatedCallerAfter > *MaxCallerStackSize)
+        return InlineResult::failure("caller stacksize");
+    }
+  }
 
   return finalizeAnalysis();
 }

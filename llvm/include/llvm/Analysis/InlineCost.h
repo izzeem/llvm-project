@@ -64,6 +64,9 @@ const char FunctionInlineCostMultiplierAttributeName[] =
     "function-inline-cost-multiplier";
 
 const char MaxInlineStackSizeAttributeName[] = "inline-max-stacksize";
+
+const char MaxInlineCallerStackSizeAttributeName[] =
+    "inline-max-caller-stacksize";
 } // namespace InlineConstants
 
 // The cost-benefit pair computed by cost-benefit analysis.
